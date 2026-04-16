@@ -17,6 +17,10 @@
 	status = "okay";
 };
 
+&uart21 {
+	status = "disabled";
+};
+
 dmic_dev: &pdm20 {
 	    status = "okay";
 };
@@ -27,5 +31,23 @@ dmic_dev: &pdm20 {
 		compatible = "st,lsm6dsl";
 		/delete-property/ accel-pm;
 		/delete-property/ gyro-pm;
+	};
+};
+
+&xiao_spi {
+	status = "okay";
+	cs-gpios = <&xiao_d 7 GPIO_ACTIVE_LOW>;
+
+	sdhc0: sdhc@0 {
+		compatible = "zephyr,sdhc-spi-slot";
+		reg = <0>;
+		status = "okay";
+		spi-max-frequency = <1000000>;
+
+		mmc {
+			compatible = "zephyr,sdmmc-disk";
+			disk-name = "SD";
+			status = "okay";
+		};
 	};
 };
