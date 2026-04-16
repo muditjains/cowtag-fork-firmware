@@ -697,21 +697,45 @@ static void telemetry_publish_ble(const struct telemetry_sample *sample,
 static void telemetry_publish_console(const struct telemetry_sample *sample,
 				      const struct ble_tx_status *status)
 {
-	int trimmed_len;
+	static uint32_t row_count;
+	const char *temp_text;
+	char temp_buf[12];
 
 	if (!sample || !status) {
 		return;
 	}
 
-	trimmed_len = sample->payload_len;
-	if (trimmed_len > 0 && sample->payload[trimmed_len - 1] == '\n') {
-		trimmed_len--;
+	/* Reprint header periodically to keep long screen sessions readable. */
+	if ((row_count % 20U) == 0U) {
+		printf("\n");
+		printf("+-----+----------+-----+----------------------+----------------------+--------+-------------+\n");
+		printf("| Seq | UptimeMs | Tag | Accel (mms2) xyz     | Gyro (mrads) xyz     | TempCc | BLE c/n/s/e |\n");
+		printf("+-----+----------+-----+----------------------+----------------------+--------+-------------+\n");
 	}
 
-	printf("Local %lu | %.*s,ble_on=%u,ble_conn=%u,notify=%u,ble_sent=%u,ble_err=%d\n",
-	       (unsigned long)sample->seq, trimmed_len, sample->payload,
+	if (sample->temp_valid) {
+		(void)snprintf(temp_buf, sizeof(temp_buf), "%lld",
+			       (long long)sample->temp_centi);
+		temp_text = temp_buf;
+	} else {
+		temp_text = "NA";
+	}
+
+	printf("| %3lu | %8lld | %3u | %6lld,%6lld,%6lld | %6lld,%6lld,%6lld | %6s | %u/%u/%u/%d |\n",
+	       (unsigned long)sample->seq,
+	       (long long)sample->ts_ms,
+	       TAG_ID,
+	       (long long)sample->ax_mms2,
+	       (long long)sample->ay_mms2,
+	       (long long)sample->az_mms2,
+	       (long long)sample->gx_mrads,
+	       (long long)sample->gy_mrads,
+	       (long long)sample->gz_mrads,
+	       temp_text,
 	       status->ble_feature_on, status->conn_present, status->notify_on,
 	       status->sent, status->send_err);
+
+	row_count++;
 }
 
 int main(void)
