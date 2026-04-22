@@ -18,7 +18,9 @@
 };
 
 &uart21 {
+	/* GNSS disabled for now; D6 is reused as SD card CS. */
 	status = "disabled";
+	current-speed = <9600>;
 };
 
 dmic_dev: &pdm20 {
@@ -35,19 +37,35 @@ dmic_dev: &pdm20 {
 };
 
 &xiao_spi {
-	status = "okay";
-	cs-gpios = <&xiao_d 7 GPIO_ACTIVE_LOW>;
+	/* Use spi-bitbang for SD as a workaround for hardware SPI init failures. */
+	status = "disabled";
+};
 
-	sdhc0: sdhc@0 {
-		compatible = "zephyr,sdhc-spi-slot";
-		reg = <0>;
+/ {
+	spibb0: spibb0 {
+		compatible = "zephyr,spi-bitbang";
 		status = "okay";
-		spi-max-frequency = <1000000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
 
-		mmc {
-			compatible = "zephyr,sdmmc-disk";
-			disk-name = "SD";
-			status = "okay";
+		/* XIAO connector pins: D8=SCK, D10=MOSI, D9=MISO, D6=CS */
+		clk-gpios = <&xiao_d 8 GPIO_ACTIVE_HIGH>;
+		mosi-gpios = <&xiao_d 10 GPIO_ACTIVE_HIGH>;
+		miso-gpios = <&xiao_d 9 GPIO_ACTIVE_HIGH>;
+		cs-gpios = <&xiao_d 6 GPIO_ACTIVE_LOW>;
+
+			sdhc0: sdhc@0 {
+				compatible = "zephyr,sdhc-spi-slot";
+				reg = <0>;
+				status = "okay";
+			/* Keep conservative for bitbang stability; tune later after bring-up. */
+			spi-max-frequency = <1000000>;
+
+				mmc {
+					compatible = "zephyr,sdmmc-disk";
+					disk-name = "SD";
+					status = "okay";
+				};
 		};
 	};
 };

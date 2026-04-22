@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/sensor.h>
@@ -17,12 +18,12 @@
 #include <zephyr/storage/disk_access.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
+#include <ff.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <bluetooth/services/nus.h>
-#include <ff.h>
 
 #define SLEEP_TIME_MS 1000
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
@@ -36,8 +37,7 @@
 #define SD_DISK_DRIVE_NAME "SD"
 #define SD_MOUNT_POINT "/SD:"
 #define SD_LOG_FILE "/SD:/cowtag.csv"
-#define SD_INIT_RETRIES 5
-#define SD_INIT_RETRY_DELAY_MS 200
+#define SD_RECOVERY_RETRY_MS 10000U
 
 enum app_feature {
 	APP_FEATURE_IMU = BIT(0),
@@ -52,12 +52,12 @@ enum app_feature {
 /*
  * Feature switchboard.
  * Add/remove bits here to activate/deactivate features.
- * Keep SD logging disabled until the SD module is physically wired.
+ * Keep optional features controlled here for quick field debugging.
  */
 static uint32_t app_feature_mask =
 	APP_FEATURE_IMU |
 	APP_FEATURE_DIE_TEMP |
-	APP_FEATURE_BLE;
+	APP_FEATURE_SD_LOGGING;
 
 #define IMU_NODE DT_ALIAS(imu0)
 #define DIE_TEMP_NODE DT_ALIAS(die_temp0)
@@ -83,6 +83,7 @@ static const struct gpio_dt_spec status_led = GPIO_DT_SPEC_GET(LED0_NODE, gpios)
 #else
 #define HAVE_STATUS_LED 0
 #endif
+
 static bool status_led_ready;
 
 static struct bt_conn *current_conn;
@@ -95,7 +96,17 @@ static FATFS fat_fs;
 static struct fs_mount_t sd_mount = {
 	.type = FS_FATFS,
 	.fs_data = &fat_fs,
+	.storage_dev = (void *)SD_DISK_DRIVE_NAME,
 };
+static char sd_active_log_file[40] = SD_LOG_FILE;
+static struct fs_file_t sd_log_file;
+static bool sd_file_open;
+static int64_t sd_recovery_due_ms;
+static uint32_t sd_recovery_attempts;
+
+static int sd_card_append_line(const char *line, size_t len);
+static void sd_schedule_recovery(int err);
+static void sd_service_recovery(void);
 
 struct cow_adv_status {
 	uint16_t company_id_le;
@@ -176,133 +187,114 @@ static void feature_print_config(void)
 	       feature_enabled(APP_FEATURE_STATUS_LED));
 }
 
-static void sd_card_print_hw_diag(void)
-{
-#if DT_NODE_EXISTS(DT_NODELABEL(sdhc0))
-	const struct device *const sdhc_dev = DEVICE_DT_GET(DT_NODELABEL(sdhc0));
-	const struct device *const spi_dev = DEVICE_DT_GET(DT_PARENT(DT_NODELABEL(sdhc0)));
-
-	printf("SDHC dev=%s ready=%d\n", sdhc_dev->name, device_is_ready(sdhc_dev));
-	printf("SDHC SPI bus=%s ready=%d\n", spi_dev->name, device_is_ready(spi_dev));
-#else
-	printf("SDHC node not found in devicetree\n");
-#endif
-}
-
-static void sd_card_print_ioctl_diag(const char *stage)
-{
-	uint32_t value = 0;
-	int err;
-
-	err = disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_GET_SECTOR_COUNT, &value);
-	printf("SD %s ioctl sector_count: err=%d val=%u\n", stage, err, value);
-
-	value = 0;
-	err = disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_GET_SECTOR_SIZE, &value);
-	printf("SD %s ioctl sector_size: err=%d val=%u\n", stage, err, value);
-
-	value = 0;
-	err = disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_GET_ERASE_BLOCK_SZ, &value);
-	printf("SD %s ioctl erase_block: err=%d val=%u\n", stage, err, value);
-}
-
 static int sd_card_mount(void)
 {
-	uint32_t block_count = 0;
-	uint32_t block_size = 0;
-	uint64_t memory_size_mb;
-	struct fs_file_t file;
-	struct fs_dirent entry = {0};
 	static const char *const header =
 		"seq,ts_ms,tag,ax_mms2,ay_mms2,az_mms2,gx_mrads,gy_mrads,gz_mrads,temp_centi\n";
+	struct fs_dirent entry = {0};
+	ssize_t wrote;
 	int err;
 
-	/* Some SD modules need additional power-up time before first SPI transaction. */
-	k_msleep(250);
-	sd_card_print_hw_diag();
-	sd_card_print_ioctl_diag("pre-init");
-
-	for (int attempt = 1; attempt <= SD_INIT_RETRIES; attempt++) {
-		err = disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_CTRL_INIT, NULL);
-		if (err == 0) {
-			break;
-		}
-
-		printf("SD init attempt %d/%d failed: %d\n", attempt, SD_INIT_RETRIES, err);
-		if (err == -EIO) {
-			printf("SD link error (-EIO): check D8/D9/D10/D7 wiring, power rail, and card seating\n");
-		}
-		sd_card_print_ioctl_diag("after-fail");
-		k_msleep(SD_INIT_RETRY_DELAY_MS);
-	}
-
-	if (err != 0) {
+	err = disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_CTRL_INIT, NULL);
+	if (err < 0) {
 		printf("SD init failed: %d\n", err);
 		return err;
-	}
-	sd_card_print_ioctl_diag("post-init");
-
-	if (disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_GET_SECTOR_COUNT, &block_count) == 0 &&
-	    disk_access_ioctl(SD_DISK_DRIVE_NAME, DISK_IOCTL_GET_SECTOR_SIZE, &block_size) == 0) {
-		memory_size_mb = (uint64_t)block_count * block_size;
-		printf("SD sectors=%u sector_size=%u size_mb=%u\n",
-		       block_count, block_size, (uint32_t)(memory_size_mb >> 20));
 	}
 
 	sd_mount.mnt_point = SD_MOUNT_POINT;
 	err = fs_mount(&sd_mount);
-	if (err != FR_OK) {
+	if (err < 0) {
 		printf("SD mount failed: %d\n", err);
 		return err;
 	}
 
 	sd_mounted = true;
+	sd_recovery_due_ms = 0;
+	sd_recovery_attempts = 0;
 	printf("SD mounted at %s\n", SD_MOUNT_POINT);
 
-	if (fs_stat(SD_LOG_FILE, &entry) < 0 || entry.size == 0U) {
-		fs_file_t_init(&file);
-		err = fs_open(&file, SD_LOG_FILE, FS_O_CREATE | FS_O_WRITE | FS_O_APPEND);
-		if (err < 0) {
-			printf("SD open log failed: %d\n", err);
-			return err;
-		}
-
-		if (fs_write(&file, header, strlen(header)) < 0) {
-			printf("SD write header failed\n");
-		}
-
-		(void)fs_close(&file);
+	fs_file_t_init(&sd_log_file);
+	err = fs_open(&sd_log_file, sd_active_log_file,
+		      FS_O_CREATE | FS_O_APPEND | FS_O_RDWR);
+	if (err < 0) {
+		printf("SD open log failed: %d (%s)\n", err, sd_active_log_file);
+		(void)fs_unmount(&sd_mount);
+		sd_mounted = false;
+		return err;
 	}
+	sd_file_open = true;
+
+	if (fs_stat(sd_active_log_file, &entry) == 0 && entry.size == 0U) {
+		wrote = fs_write(&sd_log_file, header, strlen(header));
+		if (wrote < 0 || (size_t)wrote != strlen(header)) {
+			printf("SD header write failed: %d\n", (int)wrote);
+			return (wrote < 0) ? (int)wrote : -EIO;
+		}
+		(void)fs_sync(&sd_log_file);
+	}
+
+	printf("SD logging file: %s\n", sd_active_log_file);
 
 	return 0;
 }
 
 static int sd_card_append_line(const char *line, size_t len)
 {
-	struct fs_file_t file;
 	ssize_t wrote;
 	int err;
 
-	if (!sd_mounted || !line || len == 0U) {
+	if (!sd_mounted || !sd_file_open || !line || len == 0U) {
 		return -ENODEV;
 	}
 
-	fs_file_t_init(&file);
-	err = fs_open(&file, SD_LOG_FILE, FS_O_CREATE | FS_O_WRITE | FS_O_APPEND);
-	if (err < 0) {
-		return err;
-	}
-
-	wrote = fs_write(&file, line, len);
-	(void)fs_close(&file);
+	wrote = fs_write(&sd_log_file, line, len);
 	if (wrote < 0) {
 		return (int)wrote;
 	}
 	if ((size_t)wrote != len) {
 		return -EIO;
 	}
-
+	err = fs_sync(&sd_log_file);
+	if (err < 0) {
+		return err;
+	}
 	return 0;
+}
+
+static void sd_schedule_recovery(int err)
+{
+	if (sd_file_open) {
+		(void)fs_close(&sd_log_file);
+		sd_file_open = false;
+	}
+	sd_mounted = false;
+	sd_recovery_attempts++;
+	sd_recovery_due_ms = k_uptime_get() + SD_RECOVERY_RETRY_MS;
+	printf("SD recovery scheduled in %u ms (attempt=%u, reason=%d)\n",
+	       SD_RECOVERY_RETRY_MS, sd_recovery_attempts, err);
+}
+
+static void sd_service_recovery(void)
+{
+	int ret;
+	int64_t now;
+
+	if (!feature_enabled(APP_FEATURE_SD_LOGGING) || sd_mounted) {
+		return;
+	}
+	now = k_uptime_get();
+	if (sd_recovery_due_ms > now) {
+		return;
+	}
+
+	printf("SD recovery attempt %u...\n", sd_recovery_attempts + 1U);
+	ret = sd_card_mount();
+	if (ret < 0) {
+		sd_schedule_recovery(ret);
+		return;
+	}
+
+	printf("SD recovery success: %s\n", sd_active_log_file);
 }
 
 static void adv_status_set_sequence(uint32_t sequence_number)
@@ -620,8 +612,8 @@ static void telemetry_publish_sd(const struct telemetry_sample *sample)
 
 	sd_ret = sd_card_append_line(sample->payload, (size_t)sample->payload_len);
 	if (sd_ret < 0) {
-		printf("SD append failed: %d (disabling SD logging)\n", sd_ret);
-		sd_mounted = false;
+		printf("SD append failed: %d\n", sd_ret);
+		sd_schedule_recovery(sd_ret);
 	}
 }
 
@@ -732,7 +724,7 @@ static void telemetry_publish_console(const struct telemetry_sample *sample,
 	       (long long)sample->gy_mrads,
 	       (long long)sample->gz_mrads,
 	       temp_text,
-	       status->ble_feature_on, status->conn_present, status->notify_on,
+	       status->conn_present, status->notify_on,
 	       status->sent, status->send_err);
 
 	row_count++;
@@ -746,6 +738,7 @@ int main(void)
 	bool led_on = false;
 	int ret;
 
+	printf("FW profile: SD_BASELINE_NO_GNSS_NO_BLE_INIT\n");
 	feature_print_config();
 
 	if (feature_enabled(APP_FEATURE_STATUS_LED)) {
@@ -808,10 +801,10 @@ int main(void)
 	if (feature_enabled(APP_FEATURE_SD_LOGGING)) {
 		ret = sd_card_mount();
 		if (ret < 0) {
-			printf("Continuing without SD logging\n");
-			feature_set(APP_FEATURE_SD_LOGGING, false);
+			printf("Continuing with SD recovery mode\n");
+			sd_schedule_recovery(ret);
 		} else {
-			printf("SD logging file: %s\n", SD_LOG_FILE);
+			printf("SD logging file: %s\n", sd_active_log_file);
 		}
 	} else {
 		printf("SD logging feature disabled\n");
@@ -827,6 +820,7 @@ int main(void)
 		}
 
 		telemetry_publish_sd(&sample);
+		sd_service_recovery();
 		telemetry_publish_ble(&sample, &ble_status);
 		telemetry_publish_console(&sample, &ble_status);
 
