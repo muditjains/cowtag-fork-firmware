@@ -5,6 +5,7 @@
  */
 
 #include <limits.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,8 +25,12 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <bluetooth/services/nus.h>
+#include "ml_inference.h"
 
-#define SLEEP_TIME_MS 1000
+#define SAMPLE_RATE_HZ 10U
+#define SAMPLE_PERIOD_MS (1000U / SAMPLE_RATE_HZ)
+#define ML_WINDOW_SAMPLES 50U
+#define ML_FEATURES_PER_SAMPLE 6U
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
 #define TAG_ID 27U
@@ -47,6 +52,7 @@ enum app_feature {
 	APP_FEATURE_ADV_UPDATE = BIT(4),
 	APP_FEATURE_SD_LOGGING = BIT(5),
 	APP_FEATURE_STATUS_LED = BIT(6),
+	APP_FEATURE_ML = BIT(7),
 };
 
 /*
@@ -57,7 +63,9 @@ enum app_feature {
 static uint32_t app_feature_mask =
 	APP_FEATURE_IMU |
 	APP_FEATURE_DIE_TEMP |
-	APP_FEATURE_SD_LOGGING;
+	APP_FEATURE_BLE |
+	APP_FEATURE_SD_LOGGING |
+	APP_FEATURE_ML;
 
 #define IMU_NODE DT_ALIAS(imu0)
 #define DIE_TEMP_NODE DT_ALIAS(die_temp0)
@@ -161,6 +169,19 @@ struct ble_tx_status {
 	int send_err;
 };
 
+struct ml_tx_status {
+	bool ml_feature_on;
+	bool ready;
+	bool ran;
+	int infer_err;
+	int top_index;
+	int32_t top_score_q;
+	uint32_t infer_us;
+};
+
+static int64_t ml_window[ML_WINDOW_SAMPLES][ML_FEATURES_PER_SAMPLE];
+static size_t ml_window_count;
+
 static bool feature_enabled(enum app_feature feature)
 {
 	return (app_feature_mask & feature) != 0U;
@@ -177,14 +198,15 @@ static void feature_set(enum app_feature feature, bool enabled)
 
 static void feature_print_config(void)
 {
-	printf("Features: imu=%d temp=%d ble=%d ble_tpl=%d adv_upd=%d sd=%d led=%d\n",
+	printf("Features: imu=%d temp=%d ble=%d ble_tpl=%d adv_upd=%d sd=%d led=%d ml=%d\n",
 	       feature_enabled(APP_FEATURE_IMU),
 	       feature_enabled(APP_FEATURE_DIE_TEMP),
 	       feature_enabled(APP_FEATURE_BLE),
 	       feature_enabled(APP_FEATURE_BLE_TEMPLATE),
 	       feature_enabled(APP_FEATURE_ADV_UPDATE),
 	       feature_enabled(APP_FEATURE_SD_LOGGING),
-	       feature_enabled(APP_FEATURE_STATUS_LED));
+	       feature_enabled(APP_FEATURE_STATUS_LED),
+	       feature_enabled(APP_FEATURE_ML));
 }
 
 static int sd_card_mount(void)
@@ -687,22 +709,26 @@ static void telemetry_publish_ble(const struct telemetry_sample *sample,
 }
 
 static void telemetry_publish_console(const struct telemetry_sample *sample,
-				      const struct ble_tx_status *status)
+				      const struct ble_tx_status *status,
+				      const struct ml_tx_status *ml_status)
 {
 	static uint32_t row_count;
 	const char *temp_text;
+	const char *ml_state;
 	char temp_buf[12];
+	char ml_buf[28];
+	char sd_buf[2];
 
-	if (!sample || !status) {
+	if (!sample || !status || !ml_status) {
 		return;
 	}
 
 	/* Reprint header periodically to keep long screen sessions readable. */
 	if ((row_count % 20U) == 0U) {
 		printf("\n");
-		printf("+-----+----------+-----+----------------------+----------------------+--------+-------------+\n");
-		printf("| Seq | UptimeMs | Tag | Accel (mms2) xyz     | Gyro (mrads) xyz     | TempCc | BLE c/n/s/e |\n");
-		printf("+-----+----------+-----+----------------------+----------------------+--------+-------------+\n");
+		printf("+-----+----------+-----+----------------------+----------------------+--------+----+-------------+---------------------------+\n");
+		printf("| Seq | UptimeMs | Tag | Accel (mms2) xyz     | Gyro (mrads) xyz     | TempCc | SD | BLE c/n/s/e | ML cls/score_q/us/state   |\n");
+		printf("+-----+----------+-----+----------------------+----------------------+--------+----+-------------+---------------------------+\n");
 	}
 
 	if (sample->temp_valid) {
@@ -713,7 +739,31 @@ static void telemetry_publish_console(const struct telemetry_sample *sample,
 		temp_text = "NA";
 	}
 
-	printf("| %3lu | %8lld | %3u | %6lld,%6lld,%6lld | %6lld,%6lld,%6lld | %6s | %u/%u/%u/%d |\n",
+	if (!feature_enabled(APP_FEATURE_ML)) {
+		ml_state = "OFF";
+		(void)snprintf(ml_buf, sizeof(ml_buf), "--/---/---/%s", ml_state);
+	} else if (!ml_status->ready) {
+		ml_state = "INIT";
+		(void)snprintf(ml_buf, sizeof(ml_buf), "--/---/---/%s", ml_state);
+	} else if (!ml_status->ran) {
+		ml_state = "WARM";
+		(void)snprintf(ml_buf, sizeof(ml_buf), "--/---/---/%s", ml_state);
+	} else if (ml_status->infer_err < 0) {
+		ml_state = "ERR";
+		(void)snprintf(ml_buf, sizeof(ml_buf), "--/---/---/%s", ml_state);
+	} else {
+		ml_state = "OK";
+		(void)snprintf(ml_buf, sizeof(ml_buf), "%2d/%4ld/%3lu/%s",
+			       ml_status->top_index,
+			       (long)ml_status->top_score_q,
+			       (unsigned long)ml_status->infer_us,
+			       ml_state);
+	}
+
+	sd_buf[0] = (feature_enabled(APP_FEATURE_SD_LOGGING) && sd_mounted) ? 'Y' : 'N';
+	sd_buf[1] = '\0';
+
+	printf("| %3lu | %8lld | %3u | %6lld,%6lld,%6lld | %6lld,%6lld,%6lld | %6s | %2s | %u/%u/%u/%d | %-25s |\n",
 	       (unsigned long)sample->seq,
 	       (long long)sample->ts_ms,
 	       TAG_ID,
@@ -724,8 +774,19 @@ static void telemetry_publish_console(const struct telemetry_sample *sample,
 	       (long long)sample->gy_mrads,
 	       (long long)sample->gz_mrads,
 	       temp_text,
+	       sd_buf,
 	       status->conn_present, status->notify_on,
-	       status->sent, status->send_err);
+	       status->sent, status->send_err,
+	       ml_buf);
+
+	if ((row_count % 20U) == 19U && ml_status->ml_feature_on) {
+		struct ml_perf_metrics m;
+		if (ml_get_metrics(&m) == 0 && m.model_loaded) {
+			printf("ML perf: n=%u us(last/avg/max)=%u/%u/%u arena=%u/%uB\n",
+			       m.infer_count, m.infer_last_us, m.infer_avg_us, m.infer_max_us,
+			       m.arena_used_bytes, m.arena_config_bytes);
+		}
+	}
 
 	row_count++;
 }
@@ -734,6 +795,7 @@ int main(void)
 {
 	struct telemetry_sample sample;
 	struct ble_tx_status ble_status;
+	struct ml_tx_status ml_status;
 	bool temp_enabled = false;
 	bool led_on = false;
 	int ret;
@@ -803,14 +865,23 @@ int main(void)
 		if (ret < 0) {
 			printf("Continuing with SD recovery mode\n");
 			sd_schedule_recovery(ret);
-		} else {
-			printf("SD logging file: %s\n", sd_active_log_file);
 		}
 	} else {
 		printf("SD logging feature disabled\n");
 	}
 
-	printf("Telemetry loop started (seq + accel + gyro + optional die-temp)\n");
+	if (feature_enabled(APP_FEATURE_ML)) {
+		ret = ml_init();
+		if (ret < 0) {
+			printf("ML init failed: %d (disabling ML feature)\n", ret);
+			feature_set(APP_FEATURE_ML, false);
+		}
+	} else {
+		printf("ML feature disabled\n");
+	}
+
+	printf("Telemetry loop started (%u Hz, ML window=%u)\n",
+	       SAMPLE_RATE_HZ, ML_WINDOW_SAMPLES);
 
 	while (1) {
 		ret = telemetry_sample_collect(&sample, temp_enabled);
@@ -822,7 +893,55 @@ int main(void)
 		telemetry_publish_sd(&sample);
 		sd_service_recovery();
 		telemetry_publish_ble(&sample, &ble_status);
-		telemetry_publish_console(&sample, &ble_status);
+		ml_status.ml_feature_on = feature_enabled(APP_FEATURE_ML);
+		ml_status.ready = (ml_is_ready() == 1);
+		ml_status.ran = false;
+		ml_status.infer_err = 0;
+		ml_status.top_index = -1;
+		ml_status.top_score_q = 0;
+		ml_status.infer_us = 0U;
+
+		if (feature_enabled(APP_FEATURE_ML) && ml_status.ready) {
+			struct ml_infer_result ml_result;
+			int ml_ret = -EAGAIN;
+
+			if (ml_window_count < ML_WINDOW_SAMPLES) {
+				ml_window[ml_window_count][0] = sample.ax_mms2;
+				ml_window[ml_window_count][1] = sample.ay_mms2;
+				ml_window[ml_window_count][2] = sample.az_mms2;
+				ml_window[ml_window_count][3] = sample.gx_mrads;
+				ml_window[ml_window_count][4] = sample.gy_mrads;
+				ml_window[ml_window_count][5] = sample.gz_mrads;
+				ml_window_count++;
+			} else {
+				(void)memmove(&ml_window[0][0],
+					      &ml_window[1][0],
+					      (ML_WINDOW_SAMPLES - 1U) *
+					      ML_FEATURES_PER_SAMPLE *
+					      sizeof(int64_t));
+				ml_window[ML_WINDOW_SAMPLES - 1U][0] = sample.ax_mms2;
+				ml_window[ML_WINDOW_SAMPLES - 1U][1] = sample.ay_mms2;
+				ml_window[ML_WINDOW_SAMPLES - 1U][2] = sample.az_mms2;
+				ml_window[ML_WINDOW_SAMPLES - 1U][3] = sample.gx_mrads;
+				ml_window[ML_WINDOW_SAMPLES - 1U][4] = sample.gy_mrads;
+				ml_window[ML_WINDOW_SAMPLES - 1U][5] = sample.gz_mrads;
+			}
+
+			if (ml_window_count == ML_WINDOW_SAMPLES) {
+				ml_ret = ml_infer_window6(&ml_window[0][0], ML_WINDOW_SAMPLES, &ml_result);
+			}
+
+			if (ml_ret == 0) {
+				ml_status.ran = true;
+				ml_status.top_index = ml_result.top_index;
+				ml_status.top_score_q = ml_result.top_score_q;
+				ml_status.infer_us = ml_result.infer_us;
+			} else if (ml_ret != -EAGAIN) {
+				ml_status.infer_err = ml_ret;
+			}
+		}
+
+		telemetry_publish_console(&sample, &ble_status, &ml_status);
 
 #if HAVE_STATUS_LED
 		if (feature_enabled(APP_FEATURE_STATUS_LED) && status_led_ready) {
@@ -839,7 +958,7 @@ int main(void)
 			}
 		}
 
-		k_msleep(SLEEP_TIME_MS);
+		k_msleep(SAMPLE_PERIOD_MS);
 	}
 
 	return 0;

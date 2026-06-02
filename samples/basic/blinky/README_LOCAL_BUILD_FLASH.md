@@ -101,8 +101,10 @@ west flash -d build --runner openocd --serial 8C5553CA
 screen /dev/cu.usbmodem07AD3A9E3 115200
 screen /dev/cu.usbmodem746E617A3 115200
 
+
+
 usbmodem07AD3A9E3 - Mudit Board
-usbmodem746E617A3 - Richards Board
+usbmodem746E617A3 - Richards Board on the orange cowtag
 
 ## Quick troubleshooting
 
